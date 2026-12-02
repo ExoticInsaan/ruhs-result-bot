@@ -88,25 +88,24 @@ def note(kind, msg):
 def fetch_one(page, s):
     open_form(page)
     note("notice", f"page title={page.title()!r} url={page.url} text={page.inner_text('body')[:200]!r}")
-    roll = find_input(page, ["roll"])
-    year = find_input(page, ["year"], exclude=["number"])
-    enrol = find_input(page, ["enrol", "enrl", "number"], exclude=["year", "roll"], skip=[x for x in (roll, year) if x])
-    if roll and year and not enrol:  # fallback: form order is Roll, Year, Number
-        boxes = [b for b in visible_inputs(page) if b.evaluate("e => e.tagName") != "SELECT"]
-        rest = [b for b in boxes if not any(b is x for x in (roll, year))]
-        enrol = rest[0] if rest else None
-    if not (roll and enrol):
+    # The form order on screen is: Roll Number, Enrolment Year, Enrolment Number.
+    boxes = page.locator("input:visible:not([type=hidden]):not([type=submit]):not([type=button]):not([type=checkbox]):not([type=radio])")
+    n = boxes.count()
+    info = [(boxes.nth(i).get_attribute("id"), boxes.nth(i).get_attribute("name"), boxes.nth(i).get_attribute("placeholder"),
+             boxes.nth(i).get_attribute("maxlength")) for i in range(n)]
+    note("notice", f"input boxes (id,name,placeholder,maxlength)={info}")
+    if n < 3:
         page.screenshot(path=f'{DEBUG}/form_{s["serial"]}.png'); open(f'{DEBUG}/form_{s["serial"]}.html', "w").write(page.content())
-        print("  ! form boxes not found (see debug/ folder)"); note("error", "form boxes not found"); return False
-    fill(roll, s["roll_no"])
-    if year: fill(year, s["enrol_year"]); fill(enrol, s["enrolment_no"])
-    else: fill(enrol, f'{s["enrol_year"]}/{s["enrolment_no"]}')
-    if year:  # verify what actually landed in the boxes
-        got = (roll.input_value(), year.input_value(), enrol.input_value())
-        want = (s["roll_no"], s["enrol_year"], s["enrolment_no"])
-        if got != want:
-            note("error", f"form values wrong: got {got}, wanted {want}")
-            print(f"  ! form values wrong: got {got}, wanted {want}"); return False
+        print(f"  ! expected 3 boxes, found {n} (see debug/ folder)"); raise SystemExit("form boxes not found")
+    roll, year, enrol = boxes.nth(0), boxes.nth(1), boxes.nth(2)
+    for box, val in ((roll, s["roll_no"]), (year, s["enrol_year"]), (enrol, s["enrolment_no"])):
+        box.click(); box.fill(""); box.press_sequentially(val, delay=30)
+    got = (roll.input_value(), year.input_value(), enrol.input_value())
+    want = (s["roll_no"], s["enrol_year"], s["enrolment_no"])
+    if got != want:
+        page.screenshot(path=f'{DEBUG}/form_{s["serial"]}.png')
+        print(f"  ! form values wrong: got {got}, wanted {want}\n  boxes: {info}")
+        raise SystemExit("form filled wrongly - stopping (not retrying)")
     btn = page.query_selector("input[type=submit], button[type=submit], button:has-text('View'), input[value*=View]")
     (btn.click() if btn else page.keyboard.press("Enter"))
     page.wait_for_load_state("networkidle")
