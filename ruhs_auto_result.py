@@ -74,12 +74,16 @@ def open_form(page):
         if link.count(): link.click(); page.wait_for_load_state("networkidle")
         else: print(f"  ! exam link containing '{EXAM_TEXT}' not found on page")
 
+def note(kind, msg):
+    print(f"::{kind}::" + re.sub(r"\s+", " ", msg)[:400])
+
 def fetch_one(page, s):
     open_form(page)
+    note("notice", f"page title={page.title()!r} url={page.url} text={page.inner_text('body')[:200]!r}")
     roll = find_input(page, ["roll"]); enrol = find_input(page, ["enrol", "enrl"]); year = find_input(page, ["year"])
     if not (roll and enrol):
         page.screenshot(path=f'{DEBUG}/form_{s["serial"]}.png'); open(f'{DEBUG}/form_{s["serial"]}.html', "w").write(page.content())
-        print("  ! form boxes not found (see debug/ folder)"); return False
+        print("  ! form boxes not found (see debug/ folder)"); note("error", "form boxes not found"); return False
     fill(roll, s["roll_no"])
     if year: fill(year, s["enrol_year"]); fill(enrol, s["enrolment_no"])
     else: fill(enrol, f'{s["enrol_year"]}/{s["enrolment_no"]}')
@@ -91,6 +95,7 @@ def fetch_one(page, s):
     ok = not any(w in body for w in bad) and (s["roll_no"] in body or s["name"].split()[0].lower() in body)
     if not ok:
         page.screenshot(path=f'{DEBUG}/after_{s["serial"]}.png')
+        note("notice", f"after submit text={page.inner_text('body')[:300]!r}")
     return ok
 
 def main():
@@ -107,7 +112,7 @@ def main():
             for s in pending:
                 print(f'[{s["serial"]}] {s["name"]} ...', end=" ")
                 try: ok = fetch_one(page, s)
-                except Exception as e: print("error:", e); ok = False
+                except Exception as e: print("error:", e); note("error", f"exception: {e}"); ok = False
                 if ok:
                     fn = f'{OUT}/{s["serial"]}_{re.sub(r"[^A-Za-z0-9]+","_",s["name"])}_{s["roll_no"]}.pdf'
                     page.pdf(path=fn); print("saved", fn); upload(s, fn)
