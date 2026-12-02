@@ -135,7 +135,8 @@ def fetch_one(page, s):
     btn.click()
     try: page.wait_for_load_state("networkidle", timeout=20000)
     except Exception: pass
-    page.wait_for_timeout(1500)
+    page.wait_for_timeout(4000)
+    page.screenshot(path=f'{DEBUG}/after_click_{s["serial"]}.png')
     # If the result opened in a new tab/window, switch to it
     new_pages = [pg for pg in page.context.pages if pg not in pages_before]
     if new_pages:
@@ -160,6 +161,8 @@ def main():
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=CI)
         page = browser.new_page()
+        page.on("dialog", lambda d: (note("notice", f"POPUP ALERT from site: {d.message}"), d.accept()))
+        page.on("response", lambda r: note("notice", f"POST {r.url} -> {r.status}") if r.request.method == "POST" else None)
         while pending:
             still = []
             for s in pending:
