@@ -1,0 +1,40 @@
+name: Fetch RUHS results
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"   # every 15 minutes
+  workflow_dispatch:           # manual "Run workflow" button
+    inputs:
+      only_serials:
+        description: "Only these serial nos (e.g. 16). Leave empty for everyone."
+        required: false
+      exam_text:
+        description: "Exam link text to click (e.g. SEMESTER-II). Optional."
+        required: false
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install playwright && playwright install --with-deps chromium
+      - name: Run fetcher
+        env:
+          CI: "true"
+          RESULT_URL: https://results.ruhsraj.org/Results
+          EXAM_TEXT: ${{ github.event.inputs.exam_text || vars.EXAM_TEXT }}
+          ONLY_SERIALS: ${{ github.event.inputs.only_serials }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: python ruhs_auto_result.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-and-debug
+          path: |
+            results/
+            debug/
+          if-no-files-found: ignore

@@ -1,93 +1,122 @@
 """
-RUHS auto result fetcher.
-Reads students.csv, opens the RUHS result page, fills Roll No / Enrolment No / Year
-for every student and saves each result as a PDF in the 'results' folder.
-If the result is not out yet, it waits and retries automatically.
+RUHS auto result fetcher (no-CAPTCHA portal: https://results.ruhsraj.org/Results)
 
-Setup (once):   pip install playwright && playwright install chromium
-Run:            python ruhs_auto_result.py
+Reads students.csv, fills Roll No / Enrolment No / Year for every student, saves each
+result as a PDF in ./results. Works on your laptop OR in GitHub Actions (CI=true).
+
+Optional Supabase sync (set env SUPABASE_URL + SUPABASE_KEY): uploads each PDF to the
+'results' storage bucket, records it in the 'results' table, and skips students already done.
+
+Env options:
+  RESULT_URL   result page link (default below)
+  EXAM_TEXT    text of the exam link to click on the page, e.g. "SEMESTER-II"  (optional)
+  ONLY_SERIALS comma list, e.g. "16" to fetch only one student
 """
-import csv, os, re, time, sys
+import csv, os, re, sys, time, json, urllib.request
 from playwright.sync_api import sync_playwright
 
-# ---- CHANGE THIS: paste the exact result page link (the page that has the 3 boxes) ----
-RESULT_URL = "https://ruhsraj.org/results"
-RETRY_MINUTES = 10          # how often to re-check if result is not out
-ONLY_SERIALS = None         # e.g. [16] to fetch only Jatin; None = everyone
-OUT = "results"
-os.makedirs(OUT, exist_ok=True)
+RESULT_URL = os.getenv("RESULT_URL", "https://results.ruhsraj.org/Results")
+EXAM_TEXT = os.getenv("EXAM_TEXT", "").strip()
+ONLY = [int(x) for x in os.getenv("ONLY_SERIALS", "").split(",") if x.strip()]
+CI = os.getenv("CI", "").lower() == "true"
+RETRY_MINUTES = 10
+SB_URL, SB_KEY = os.getenv("SUPABASE_URL", "").rstrip("/"), os.getenv("SUPABASE_KEY", "")
+OUT, DEBUG = "results", "debug"
+os.makedirs(OUT, exist_ok=True); os.makedirs(DEBUG, exist_ok=True)
 
+# ---------- Supabase (optional) ----------
+def sb(method, path, data=None, headers=None, raw=False):
+    h = {"apikey": SB_KEY, "Authorization": f"Bearer {SB_KEY}"}
+    h.update(headers or {})
+    body = data if raw else (json.dumps(data).encode() if data is not None else None)
+    if not raw and data is not None: h["Content-Type"] = "application/json"
+    req = urllib.request.Request(f"{SB_URL}{path}", data=body, headers=h, method=method)
+    with urllib.request.urlopen(req) as r:
+        t = r.read().decode()
+        return json.loads(t) if t else None
+
+def done_rolls():
+    if not SB_URL: return set()
+    try: return {r["roll_no"] for r in sb("GET", "/rest/v1/results?select=roll_no")}
+    except Exception as e: print("  (supabase read failed:", e, ")"); return set()
+
+def upload(s, fn):
+    if not SB_URL: return
+    try:
+        key = os.path.basename(fn)
+        sb("POST", f"/storage/v1/object/results/{key}", open(fn, "rb").read(),
+           {"Content-Type": "application/pdf", "x-upsert": "true"}, raw=True)
+        sb("POST", "/rest/v1/results", {"roll_no": s["roll_no"], "name": s["name"],
+           "enrolment_no": s["enrolment_no"], "pdf_path": key},
+           {"Prefer": "resolution=merge-duplicates"})
+        print("  uploaded to Supabase")
+    except Exception as e: print("  (supabase upload failed:", e, ")")
+
+# ---------- form helpers ----------
 def find_input(page, keywords):
-    """Find a text input/select whose name, id, placeholder or label contains a keyword."""
-    for el in page.query_selector_all("input:not([type=hidden]):not([type=submit]), select"):
+    for el in page.query_selector_all("input:not([type=hidden]):not([type=submit]):not([type=button]), select"):
         meta = " ".join(filter(None, [el.get_attribute("name"), el.get_attribute("id"),
-                                      el.get_attribute("placeholder"),
-                                      el.evaluate("e => (e.labels && e.labels[0] ? e.labels[0].innerText : '')")])).lower()
-        if any(k in meta for k in keywords):
-            return el
+              el.get_attribute("placeholder"),
+              el.evaluate("e => (e.labels && e.labels[0] ? e.labels[0].innerText : '')")])).lower()
+        if any(k in meta for k in keywords): return el
     return None
 
 def fill(el, value):
     if el.evaluate("e => e.tagName") == "SELECT":
         try: el.select_option(label=value)
         except Exception: el.select_option(value=value)
-    else:
-        el.fill(value)
+    else: el.fill(value)
+
+def open_form(page):
+    page.goto(RESULT_URL, wait_until="networkidle")
+    if EXAM_TEXT:
+        link = page.get_by_text(re.compile(re.escape(EXAM_TEXT), re.I)).first
+        if link.count(): link.click(); page.wait_for_load_state("networkidle")
+        else: print(f"  ! exam link containing '{EXAM_TEXT}' not found on page")
 
 def fetch_one(page, s):
-    page.goto(RESULT_URL, wait_until="networkidle")
-    roll = find_input(page, ["roll"])
-    enrol = find_input(page, ["enrol", "enrl"])
-    year = find_input(page, ["year"])
+    open_form(page)
+    roll = find_input(page, ["roll"]); enrol = find_input(page, ["enrol", "enrl"]); year = find_input(page, ["year"])
     if not (roll and enrol):
-        print("  ! Could not find the form boxes. Check RESULT_URL (open the page with the 3 boxes).")
-        return False
+        page.screenshot(path=f'{DEBUG}/form_{s["serial"]}.png'); open(f'{DEBUG}/form_{s["serial"]}.html', "w").write(page.content())
+        print("  ! form boxes not found (see debug/ folder)"); return False
     fill(roll, s["roll_no"])
-    # if a separate year box exists, enrolment is just the number; else use 2024/10632 style
-    if year:
-        fill(year, s["enrol_year"]); fill(enrol, s["enrolment_no"])
-    else:
-        fill(enrol, f'{s["enrol_year"]}/{s["enrolment_no"]}')
-    cap = find_input(page, ["captcha"])
-    if cap:
-        print("  CAPTCHA found - type it in the browser window, then press ENTER here.")
-        input()
-    btn = page.query_selector("input[type=submit], button[type=submit], button:has-text('View')")
+    if year: fill(year, s["enrol_year"]); fill(enrol, s["enrolment_no"])
+    else: fill(enrol, f'{s["enrol_year"]}/{s["enrolment_no"]}')
+    btn = page.query_selector("input[type=submit], button[type=submit], button:has-text('View'), input[value*=View]")
     (btn.click() if btn else page.keyboard.press("Enter"))
     page.wait_for_load_state("networkidle")
     body = page.inner_text("body").lower()
-    if any(w in body for w in ["no record", "not found", "invalid", "not declared", "does not exist"]):
-        return False
-    return s["name"].split()[0].lower() in body or "marks" in body or "result" in body
+    bad = ["no record", "not found", "invalid", "not declared", "does not exist", "incorrect"]
+    ok = not any(w in body for w in bad) and (s["roll_no"] in body or s["name"].split()[0].lower() in body)
+    if not ok:
+        page.screenshot(path=f'{DEBUG}/after_{s["serial"]}.png')
+    return ok
 
 def main():
     students = list(csv.DictReader(open("students.csv")))
-    if ONLY_SERIALS:
-        students = [s for s in students if int(s["serial"]) in ONLY_SERIALS]
-    pending = students[:]
+    if ONLY: students = [s for s in students if int(s["serial"]) in ONLY]
+    have = done_rolls()
+    pending = [s for s in students if s["roll_no"] not in have]
+    print(f"{len(pending)} students to fetch")
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=False)
+        browser = p.chromium.launch(headless=CI)
         page = browser.new_page()
         while pending:
             still = []
             for s in pending:
                 print(f'[{s["serial"]}] {s["name"]} ...', end=" ")
-                try:
-                    ok = fetch_one(page, s)
-                except Exception as e:
-                    print("error:", e); ok = False
+                try: ok = fetch_one(page, s)
+                except Exception as e: print("error:", e); ok = False
                 if ok:
                     fn = f'{OUT}/{s["serial"]}_{re.sub(r"[^A-Za-z0-9]+","_",s["name"])}_{s["roll_no"]}.pdf'
-                    page.pdf(path=fn)
-                    print("saved", fn)
-                else:
-                    print("not available yet"); still.append(s)
+                    page.pdf(path=fn); print("saved", fn); upload(s, fn)
+                else: print("not available"); still.append(s)
             pending = still
-            if pending:
-                print(f"{len(pending)} left. Re-checking in {RETRY_MINUTES} min...")
-                time.sleep(RETRY_MINUTES * 60)
+            if pending and not CI:
+                print(f"{len(pending)} left. Re-checking in {RETRY_MINUTES} min..."); time.sleep(RETRY_MINUTES * 60)
+            else: break
         browser.close()
-    print("All done. Check the 'results' folder.")
+    print("Done." if not pending else f"{len(pending)} still pending (will retry on next run).")
 
-if __name__ == "__main__":
-    main()
+if __name__ == "__main__": main()
