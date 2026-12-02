@@ -9,14 +9,14 @@ Optional Supabase sync (set env SUPABASE_URL + SUPABASE_KEY): uploads each PDF t
 
 Env options:
   RESULT_URL   result page link (default below)
-  EXAM_TEXT    text of the exam link to click on the page, e.g. "SEMESTER-II"  (optional)
+  EXAM_TEXT    text of the exam link to click on the page (default: B.SC. NURSING IV SEMESTER (MAIN))
   ONLY_SERIALS comma list, e.g. "16" to fetch only one student
 """
 import csv, os, re, sys, time, json, urllib.request
 from playwright.sync_api import sync_playwright
 
 RESULT_URL = os.getenv("RESULT_URL", "https://results.ruhsraj.org/Results")
-EXAM_TEXT = os.getenv("EXAM_TEXT", "").strip()
+EXAM_TEXT = os.getenv("EXAM_TEXT", "B.SC. NURSING IV SEMESTER (MAIN)").strip()
 ONLY = [int(x) for x in os.getenv("ONLY_SERIALS", "").split(",") if x.strip()]
 CI = os.getenv("CI", "").lower() == "true"
 RETRY_MINUTES = 10
