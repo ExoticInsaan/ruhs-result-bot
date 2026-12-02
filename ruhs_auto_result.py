@@ -53,12 +53,20 @@ def upload(s, fn):
     except Exception as e: print("  (supabase upload failed:", e, ")")
 
 # ---------- form helpers ----------
-def find_input(page, keywords):
-    for el in page.query_selector_all("input:not([type=hidden]):not([type=submit]):not([type=button]), select"):
-        meta = " ".join(filter(None, [el.get_attribute("name"), el.get_attribute("id"),
-              el.get_attribute("placeholder"),
-              el.evaluate("e => (e.labels && e.labels[0] ? e.labels[0].innerText : '')")])).lower()
-        if any(k in meta for k in keywords): return el
+def meta_of(el):
+    return " ".join(filter(None, [el.get_attribute("name"), el.get_attribute("id"),
+          el.get_attribute("placeholder"),
+          el.evaluate("e => (e.labels && e.labels[0] ? e.labels[0].innerText : '')")])).lower()
+
+def visible_inputs(page):
+    return [el for el in page.query_selector_all(
+        "input:not([type=hidden]):not([type=submit]):not([type=button]), select") if el.is_visible()]
+
+def find_input(page, keywords, exclude=(), skip=()):
+    for el in visible_inputs(page):
+        if any(el is x for x in skip): continue
+        meta = meta_of(el)
+        if any(k in meta for k in keywords) and not any(k in meta for k in exclude): return el
     return None
 
 def fill(el, value):
@@ -80,13 +88,25 @@ def note(kind, msg):
 def fetch_one(page, s):
     open_form(page)
     note("notice", f"page title={page.title()!r} url={page.url} text={page.inner_text('body')[:200]!r}")
-    roll = find_input(page, ["roll"]); enrol = find_input(page, ["enrol", "enrl"]); year = find_input(page, ["year"])
+    roll = find_input(page, ["roll"])
+    year = find_input(page, ["year"], exclude=["number"])
+    enrol = find_input(page, ["enrol", "enrl", "number"], exclude=["year", "roll"], skip=[x for x in (roll, year) if x])
+    if roll and year and not enrol:  # fallback: form order is Roll, Year, Number
+        boxes = [b for b in visible_inputs(page) if b.evaluate("e => e.tagName") != "SELECT"]
+        rest = [b for b in boxes if not any(b is x for x in (roll, year))]
+        enrol = rest[0] if rest else None
     if not (roll and enrol):
         page.screenshot(path=f'{DEBUG}/form_{s["serial"]}.png'); open(f'{DEBUG}/form_{s["serial"]}.html', "w").write(page.content())
         print("  ! form boxes not found (see debug/ folder)"); note("error", "form boxes not found"); return False
     fill(roll, s["roll_no"])
     if year: fill(year, s["enrol_year"]); fill(enrol, s["enrolment_no"])
     else: fill(enrol, f'{s["enrol_year"]}/{s["enrolment_no"]}')
+    if year:  # verify what actually landed in the boxes
+        got = (roll.input_value(), year.input_value(), enrol.input_value())
+        want = (s["roll_no"], s["enrol_year"], s["enrolment_no"])
+        if got != want:
+            note("error", f"form values wrong: got {got}, wanted {want}")
+            print(f"  ! form values wrong: got {got}, wanted {want}"); return False
     btn = page.query_selector("input[type=submit], button[type=submit], button:has-text('View'), input[value*=View]")
     (btn.click() if btn else page.keyboard.press("Enter"))
     page.wait_for_load_state("networkidle")
