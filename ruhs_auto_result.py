@@ -85,7 +85,27 @@ def open_form(page):
 def note(kind, msg):
     print(f"::{kind}::" + re.sub(r"\s+", " ", msg)[:400])
 
+RESULT_PAGE = [None]  # page that actually holds the result (may be a new tab)
+
+def find_view_button(page):
+    """Find the visible 'View Result' button/link by its text, whatever tag it is."""
+    candidates = [
+        page.get_by_role("button", name=re.compile(r"view\s*result", re.I)),
+        page.get_by_role("link", name=re.compile(r"view\s*result", re.I)),
+        page.locator("input[value*='view' i]"),
+        page.locator("button, a, input[type=submit], input[type=button]").filter(has_text=re.compile(r"view\s*result", re.I)),
+        page.get_by_text(re.compile(r"view\s*result", re.I)),
+    ]
+    for loc in candidates:
+        for i in range(loc.count()):
+            el = loc.nth(i)
+            if el.is_visible():
+                note("notice", f"clicking View Result via {el.evaluate('e => e.tagName + (e.type ? \"[\" + e.type + \"]\" : \"\")')}")
+                return el
+    return None
+
 def fetch_one(page, s):
+    RESULT_PAGE[0] = None
     open_form(page)
     note("notice", f"page title={page.title()!r} url={page.url} text={page.inner_text('body')[:200]!r}")
     # The form order on screen is: Roll Number, Enrolment Year, Enrolment Number.
@@ -106,9 +126,23 @@ def fetch_one(page, s):
         page.screenshot(path=f'{DEBUG}/form_{s["serial"]}.png')
         print(f"  ! form values wrong: got {got}, wanted {want}\n  boxes: {info}")
         raise SystemExit("form filled wrongly - stopping (not retrying)")
-    btn = page.query_selector("input[type=submit], button[type=submit], button:has-text('View'), input[value*=View]")
-    (btn.click() if btn else page.keyboard.press("Enter"))
-    page.wait_for_load_state("networkidle")
+    btn = find_view_button(page)
+    if btn is None:
+        page.screenshot(path=f'{DEBUG}/nobutton_{s["serial"]}.png'); open(f'{DEBUG}/nobutton_{s["serial"]}.html', "w").write(page.content())
+        raise SystemExit("'View Result' button not found (see debug/ folder)")
+    pages_before = set(page.context.pages)
+    btn.scroll_into_view_if_needed()
+    btn.click()
+    try: page.wait_for_load_state("networkidle", timeout=20000)
+    except Exception: pass
+    page.wait_for_timeout(1500)
+    # If the result opened in a new tab/window, switch to it
+    new_pages = [pg for pg in page.context.pages if pg not in pages_before]
+    if new_pages:
+        page = new_pages[-1]
+        try: page.wait_for_load_state("networkidle", timeout=20000)
+        except Exception: pass
+    RESULT_PAGE[0] = page
     body = page.inner_text("body").lower()
     bad = ["no record", "not found", "invalid", "not declared", "does not exist", "incorrect"]
     ok = not any(w in body for w in bad) and (s["roll_no"] in body or s["name"].split()[0].lower() in body)
@@ -134,7 +168,8 @@ def main():
                 except Exception as e: print("error:", e); note("error", f"exception: {e}"); ok = False
                 if ok:
                     fn = f'{OUT}/{s["serial"]}_{re.sub(r"[^A-Za-z0-9]+","_",s["name"])}_{s["roll_no"]}.pdf'
-                    page.pdf(path=fn); print("saved", fn); upload(s, fn)
+                    (RESULT_PAGE[0] or page).pdf(path=fn); print("saved", fn); upload(s, fn)
+                    if RESULT_PAGE[0] is not None and RESULT_PAGE[0] is not page: RESULT_PAGE[0].close()
                 else: print("not available"); still.append(s)
             pending = still
             if pending and not CI:
